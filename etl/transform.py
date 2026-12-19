@@ -6,17 +6,58 @@ Transforming data pulled:
 
 import json
 import os
+import re
 import logging
 import pandas as pd
+
+from etl.extract import parse_time
 
 logger = logging.getLogger(__name__)
 
 VIDEO_COLUMNS = [
     "artist_name", "channel_id", "channel_title", "video_id", "video_title",
-    "description", "published_at", "duration", "tags", "category_id",
+    "description", "published_at", "duration", "duration_seconds", "content_type",
+    "is_collab", "tags", "category_id",
     "view_count", "like_count", "comment_count", "_extracted_at",
 ]  # keep columns even when no video is returned
 # Column types are cast in etl/load.py from schemas/*.json
+
+# content_type rules, checked in this order on the video title (case-insensitive).
+# A title-based guess: e.g. "MV Teaser" is a Teaser, "Behind the scenes MV" is Behind.
+SHORTS_MAX_SECONDS = 60
+CONTENT_RULES = [
+    ("Teaser", r"\b(teaser|trailer|coming soon)\b"),
+    ("Behind", r"\b(behind|bts|making|vlog)\b|hậu trường"),
+    ("Live",   r"\b(live|concert|stage|acoustic)\b|biểu diễn|sân khấu"),
+    ("Lyric",  r"\b(lyrics?|visualizer|audio|karaoke)\b"),
+    ("MV",     r"\b(mv|m/v|music video|official video)\b"),
+]
+# "ft. X", "feat. X", "A x B": the video features another artist
+COLLAB_PATTERN = r"\b(ft|feat|featuring)\b|\s[x×]\s"
+
+
+def parse_duration(iso: str | None) -> int | None:
+    """ISO 8601 duration -> seconds: 'PT3M45S' -> 225, 'PT1H2M' -> 3720, 'P0D' -> 0."""
+    m = re.fullmatch(r"P(?:(\d+)D)?(?:T(?:(\d+)H)?(?:(\d+)M)?(?:(\d+)S)?)?", iso or "")
+    if not m:
+        return None
+    days, hours, minutes, seconds = (int(x) if x else 0 for x in m.groups())
+    return days * 86400 + hours * 3600 + minutes * 60 + seconds
+
+
+def content_type(title: str, duration_seconds: int | None) -> str:
+    """Shorts / Teaser / Behind / Live / Lyric / MV / Other."""
+    title = title or ""
+    if "#short" in title.lower() or (duration_seconds is not None and 0 < duration_seconds <= SHORTS_MAX_SECONDS):
+        return "Shorts"
+    for label, pattern in CONTENT_RULES:
+        if re.search(pattern, title, flags=re.IGNORECASE):
+            return label
+    return "Other"
+
+
+def is_collab(title: str) -> bool:
+    return bool(re.search(COLLAB_PATTERN, title or "", flags=re.IGNORECASE))
 
 
 def build_video_table(video_raw: list[dict], artist_name:str) -> pd.DataFrame:
@@ -38,6 +79,10 @@ def build_video_table(video_raw: list[dict], artist_name:str) -> pd.DataFrame:
             dict_video_info["description"] = i["snippet"]["description"]
             dict_video_info["published_at"] = i["snippet"]["publishedAt"]
             dict_video_info["duration"] = i["contentDetails"]["duration"]
+            dict_video_info["duration_seconds"] = parse_duration(dict_video_info["duration"])
+            dict_video_info["content_type"] = content_type(dict_video_info["video_title"],
+                                                           dict_video_info["duration_seconds"])
+            dict_video_info["is_collab"] = is_collab(dict_video_info["video_title"])
             tags = i["snippet"].get("tags")
             dict_video_info["tags"] = "|".join(tags) if tags else None
             dict_video_info["category_id"] = i["snippet"]["categoryId"]
@@ -52,64 +97,87 @@ def build_video_table(video_raw: list[dict], artist_name:str) -> pd.DataFrame:
     return df_video
 
 
-def top_n_video(df:pd.DataFrame, top_n: int) -> list:
-    """Pick 10 videos with highest view_count and add them to the list
+def select_comment_videos(df: pd.DataFrame, top_views: int = 5, newest: int = 5) -> list:
+    """Videos to read comments from: the top_views most viewed videos (old hits)
+    plus the newest videos (recent releases), without duplicates.
     """
     if df.empty:
-         logger.warning("DataFrame is empty - no video to choose")
-         return []
-    
+        logger.warning("DataFrame is empty - no video to choose")
+        return []
+
     df = df.copy()
     df["view_count"] = pd.to_numeric(df["view_count"], errors="coerce")
-    top_videos = df.nlargest(top_n,"view_count")["video_id"].tolist()
-    logger.info("choose %d videos with highest views", len(top_videos))
-    return top_videos
+    df["published_at"] = pd.to_datetime(df["published_at"], utc=True, format="ISO8601")
+    by_views = df.nlargest(top_views, "view_count")["video_id"].tolist()
+    by_date = df.nlargest(newest, "published_at")["video_id"].tolist()
+    selected = list(dict.fromkeys(by_views + by_date))  # keeps order, drops duplicates
+    logger.info("Comment videos: %d most viewed + %d newest -> %d videos",
+                len(by_views), len(by_date), len(selected))
+    return selected
 
 
-def build_comment_table(comment_raw:list[dict], artist_name: str) -> pd.DataFrame:
-    comment = []
+COMMENT_COLUMNS = [
+    "artist_name", "channel_id", "video_id", "comment_id", "parent_id",
+    "author_name", "author_channel_id", "is_channel_owner", "comment_text",
+    "published_at", "updated_at", "like_count", "reply_count", "_extracted_at",
+]  # make sure the DataFrame has its columns even when comments are turned off
+
+
+def comment_row(c: dict, artist_name: str, channel_id: str, video_id: str, parent_id: str | None,
+                reply_count: int | None, extracted_at: str) -> dict:
+    """One row from a comment resource (top-level comment or reply)."""
+    snippet = c["snippet"]
+    author_channel_id = snippet.get("authorChannelId", {}).get("value")
+    return {
+        "artist_name": artist_name,
+        "channel_id": channel_id,
+        "video_id": video_id,
+        "comment_id": c["id"],
+        "parent_id": parent_id,
+        "author_name": snippet["authorDisplayName"],
+        "author_channel_id": author_channel_id,
+        # Written by the artist's own channel (e.g. a pinned promo comment)
+        "is_channel_owner": author_channel_id is not None and author_channel_id == channel_id,
+        "comment_text": snippet["textDisplay"],
+        "published_at": snippet["publishedAt"],
+        "updated_at": snippet["updatedAt"],
+        "like_count": snippet["likeCount"],
+        "reply_count": reply_count,
+        "_extracted_at": extracted_at,
+    }
+
+
+def build_comment_table(comment_raw: list[dict], artist_name: str,
+                        watermarks: dict | None = None) -> pd.DataFrame:
+    """One row per top-level comment and per reply returned with it.
+
+    watermarks: {video_id: publish time of the newest top-level comment already
+    stored}. Threads published before the watermark were loaded by an earlier
+    run and are dropped with their replies. Threads at the watermark itself are
+    kept so none is lost; the ones already stored are skipped by the MERGE on
+    comment_id in etl/load.py.
+    """
+    watermarks = watermarks or {}
+    comment, dropped = [], 0
     for page in comment_raw:
         extracted_at = page.get("_extracted_at")
-        for i in page["items"]:
-            dict_c_info = {}
-            dict_c_info["artist_name"] = artist_name
-            dict_c_info["channel_id"] = i["snippet"]["channelId"]
-            dict_c_info["video_id"] = i["snippet"]["videoId"]
-            dict_c_info["comment_id"] = i["snippet"]["topLevelComment"]["id"]
-            dict_c_info["parent_id"] = None
-            dict_c_info["author_name"] = i["snippet"]["topLevelComment"]["snippet"]["authorDisplayName"]
-            dict_c_info["comment_text"] = i["snippet"]["topLevelComment"]["snippet"]["textDisplay"]
-            dict_c_info["published_at"] = i["snippet"]["topLevelComment"]["snippet"]["publishedAt"]
-            dict_c_info["updated_at"] = i["snippet"]["topLevelComment"]["snippet"]["updatedAt"]
-            dict_c_info["like_count"] = i["snippet"]["topLevelComment"]["snippet"]["likeCount"]
-            dict_c_info["reply_count"] = i["snippet"]["totalReplyCount"]
-            dict_c_info["_extracted_at"] = extracted_at
-            comment.append(dict_c_info)
+        for thread in page["items"]:
+            top = thread["snippet"]["topLevelComment"]
+            channel_id = thread["snippet"]["channelId"]
+            video_id = thread["snippet"]["videoId"]
+            watermark = watermarks.get(video_id)
+            if watermark is not None and parse_time(top["snippet"]["publishedAt"]) < watermark:
+                dropped += 1
+                continue
 
-            for r in i.get("replies",{}).get("comments",[]):
-                dict_r_info = {}
-                dict_r_info["artist_name"] = artist_name
-                dict_r_info["channel_id"] = r["snippet"]["channelId"]
-                dict_r_info["video_id"] = r["snippet"]["videoId"]
-                dict_r_info["comment_id"] = r["id"]
-                dict_r_info["parent_id"] = r["snippet"]["parentId"]
-                dict_r_info["author_name"] = r["snippet"]["authorDisplayName"]
-                dict_r_info["comment_text"] = r["snippet"]["textDisplay"]
-                dict_r_info["published_at"] = r["snippet"]["publishedAt"]
-                dict_r_info["updated_at"] = r["snippet"]["updatedAt"]
-                dict_r_info["like_count"] = r["snippet"]["likeCount"]
-                dict_r_info["reply_count"] = None
-                dict_r_info["_extracted_at"] = extracted_at
-                comment.append(dict_r_info)
+            comment.append(comment_row(top, artist_name, channel_id, video_id, None,
+                                       thread["snippet"]["totalReplyCount"], extracted_at))
+            for reply in thread.get("replies", {}).get("comments", []):
+                comment.append(comment_row(reply, artist_name, channel_id, video_id,
+                                           reply["snippet"]["parentId"], None, extracted_at))
 
-    comment_columns = [
-        "artist_name", "channel_id", "video_id", "comment_id", "parent_id",
-        "author_name", "comment_text", "published_at", "updated_at",
-        "like_count", "reply_count", "_extracted_at",
-    ] #make sure data frame got columns even comment is turned off
-    logger.info("Number of comments = %d", len(comment))
-    df_comment = pd.DataFrame(comment, columns=comment_columns)
-    return df_comment
+    logger.info("Number of new comments = %d (%d older threads skipped)", len(comment), dropped)
+    return pd.DataFrame(comment, columns=COMMENT_COLUMNS)
 
 
 def save_json (result, path: str) -> None:

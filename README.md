@@ -7,7 +7,9 @@ An ETL pipeline that pulls video and comment data for a list of Vietnamese artis
 ```
 artists.json           — list of channel handles + artist labels
       │
-      ▼  extract.py    — call API (with retry), paginate, fail on incomplete data
+      ▼  load.py       — read the watermarks: newest comment already stored per video
+      │
+      ▼  extract.py    — call API (with retry), paginate, only new comments, fail on incomplete data
   data/raw/*.json      — raw payload, verbatim
       │
       ▼  transform.py  — flatten JSON into one row per video / comment
@@ -15,15 +17,36 @@ artists.json           — list of channel handles + artist labels
       │
       ▼  main.py       — wait until EVERY artist succeeded, then combine + de-duplicate
       │
-      ▼  load.py       — add source + ingested_at, cast to schemas/*.json, load once
+      ▼  load.py       — add source + ingested_at, cast to schemas/*.json, load videos, MERGE comments
   BigQuery
-    ├── youtube_video_table    — every run appended (history), partitioned by day
-    ├── youtube_comment_table  — latest run only
-    ├── youtube_video_latest   — view: video numbers of the latest run
-    └── youtube_video_daily    — view: one row per video per day + growth
+    ├── youtube_video_table        — every run appended (history), partitioned by day
+    ├── youtube_comment_table      — every comment once (MERGE on comment_id), partitioned by month
+    ├── youtube_comment_staging    — new comments of the current run, before the MERGE
+    ├── youtube_video_latest       — view: video numbers of the latest run
+    └── youtube_video_daily        — view: one row per video per day + growth
 ```
 
 The raw payload is saved **before** any processing. If the transform logic turns out to be wrong, the JSON can be reloaded without calling the API again — this saves quota and avoids losing data that may no longer be available.
+
+## Artist selection
+
+The 10 artists in `artists.json` are chosen by **personal preference**. They are not a ranking by views or subscribers, so the list does not claim to be the 10 biggest Vietnamese artists on YouTube.
+
+| Artist | Handle |
+|---|---|
+| Sơn Tùng M-TP | `@sontungmtp` |
+| Mỹ Tâm | `@MyTam` |
+| Đen Vâu | `@DenVau1305` |
+| Hòa Minzy | `@hoaminzy3105` |
+| Quang Hùng MasterD | `@quanghung.masterd` |
+| Bích Phương | `@bichphuongofficial` |
+| HIEUTHUHAI | `@HieuthuhaiOfficial` |
+| Anh Tú Atus | `@anhtuatus8279` |
+| Erik | `@ERIKOfficial` |
+| Binz | `@BinzDaPoet` |
+
+- Each artist is tracked through their **official channel** only. Videos released on label, distributor or fan channels are not counted, so artists who release mainly through a label look smaller than they are.
+- To track other artists, edit `artists.json` (see [Running](#running)). Nothing else in the code needs to change.
 
 ## The four API calls
 
@@ -32,7 +55,7 @@ The raw payload is saved **before** any processing. If the transform logic turns
 | 1 | `/channels` | handle | `uploads_id`, `video_count` |
 | 2 | `/playlistItems` | `uploads_id` | list of `video_id` |
 | 3 | `/videos` | `video_id` (batches of 50) | video details |
-| 4 | `/commentThreads` | top N `video_id` | comments + replies |
+| 4 | `/commentThreads` | 5 most viewed + 5 newest `video_id` | new comments + replies |
 
 Each step feeds the next. There is no endpoint that goes directly from a channel ID to comments.
 
@@ -51,7 +74,7 @@ youtube-top10-vnartist/
 │   ├── __init__.py
 │   ├── extract.py          # API calls with retry and error handling
 │   ├── transform.py        # flatten JSON → DataFrame
-│   └── load.py             # cast to schema, load DataFrame into BigQuery, refresh views
+│   └── load.py             # cast to schema, load videos, MERGE comments, refresh views
 ├── schemas/
 │   ├── youtube_video_table.json     # column names, types, modes, descriptions
 │   └── youtube_comment_table.json
@@ -76,7 +99,7 @@ source .venv/bin/activate
 pip install -r requirements.txt
 
 cp example.env .env        # then fill it in — see below
-python main.py --top-n 3 --max-pages 2 --skip-load
+python main.py --top-views 2 --newest 1 --max-pages 2 --skip-load
 ```
 
 Requires **Python 3.11+** (`pandas` 3.x). `requirements.txt` lists only the packages the pipeline imports; pip installs their dependencies.
@@ -131,7 +154,7 @@ The dataset and the jobs can live in **different projects**. Currently both are 
 | `roles/bigquery.jobUser` | the job project (`BQ_JOB_PROJECT`) | run load jobs and queries |
 | `roles/bigquery.dataEditor` | the dataset (`BQ_PROJECT.BQ_DATASET`) | create tables and views, write data |
 
-To run the jobs in the dataset's project too, grant `roles/bigquery.jobUser` on `potent-cedar-502509-i1` to the service account and set `BQ_JOB_PROJECT=potent-cedar-502509-i1`. Jobs then follow that project's billing: without billing (BigQuery sandbox) DML is not available, which the pipeline does not use.
+To run the jobs in the dataset's project too, grant `roles/bigquery.jobUser` on `potent-cedar-502509-i1` to the service account and set `BQ_JOB_PROJECT=potent-cedar-502509-i1`. Jobs then follow that project's billing. **The job project needs billing:** the comment `MERGE` is a DML statement, which the BigQuery sandbox does not allow.
 
 The dataset must exist before loading. The load job creates tables automatically (from `schemas/*.json`) but not datasets:
 
@@ -143,7 +166,7 @@ bq mk --location=asia-southeast1 potent-cedar-502509-i1:jde_k1
 
 ```bash
 python main.py                                     # all artists in artists.json
-python main.py --top-n 3 --max-pages 2 --skip-load # quick test, nothing loaded
+python main.py --top-views 2 --newest 1 --max-pages 2 --skip-load # quick test, nothing loaded
 python main.py --artist-file my_artists.json       # another list of artists
 python main.py --help
 ```
@@ -164,12 +187,13 @@ Artists are configured in `artists.json`:
 | Parameter | Default | Description |
 |---|---|---|
 | `--artist-file` | `artists.json` | JSON list of `handle` + `artist_name` |
-| `--top-n` | `10` | Number of videos per artist to pull comments for (highest view count) |
-| `--max-pages` | `20` | Max comment pages per video (100 comments per page) |
+| `--top-views` | `5` | Most viewed videos per artist to read comments from (old hits) |
+| `--newest` | `5` | Newest videos per artist to read comments from (recent releases); a video in both lists is read once |
+| `--max-pages` | `20` | Max comment pages per video (100 comments per page). Only reached the first time a video is read; after that, paging stops at the watermark |
 | `--skip-load` | off | Extract and transform only; nothing is sent to BigQuery |
 | `--log-level` | `INFO` | `DEBUG` / `INFO` / `WARNING` / `ERROR` |
 
-For a first run, use `--top-n 3 --max-pages 2 --skip-load` to exercise the extract and transform steps for a small amount of quota.
+For a first run, use `--top-views 2 --newest 1 --max-pages 2 --skip-load` to exercise the extract and transform steps for a small amount of quota.
 
 ## Error handling
 
@@ -184,13 +208,15 @@ For a first run, use `--top-n 3 --max-pages 2 --skip-load` to exercise the extra
 | **At least one artist failed** | **Nothing is loaded.** BigQuery keeps the previous complete run; `main.py` exits with code `1` |
 | All artists succeeded | Videos and comments of all artists are combined, de-duplicated on `video_id` / `comment_id`, then **both tables are cast and checked locally** against `schemas/*.json` |
 | Data does not match the schema (value that cannot be converted, `NULL` in a `REQUIRED` column, missing column) | **Nothing is loaded**, exit code `1` |
-| Data checked | Each table is loaded **once** (video first, then comments), then the views in `sql/` are refreshed |
-| Video snapshot loaded, then the comment load fails (BigQuery / network problem) | The video snapshot is **kept**: it is complete and correct. `youtube_comment_table` still holds the previous run with that run's `ingested_at`, so joins on `ingested_at` stay correct. Exit code `1`; the next successful run refreshes the comments |
+| Watermark table cannot be read (BigQuery / network problem) | Nothing is extracted, exit code `1`: going on would re-read every comment (quota) and load them again |
+| Data checked | Videos are loaded **once**, then the new comments are merged, then the views in `sql/` are refreshed |
+| The video load fails | Nothing is loaded, exit code `1` |
+| Video snapshot loaded, then the comment MERGE fails (BigQuery / network problem) | The video snapshot is **kept**: it is complete and correct. The MERGE is all-or-nothing and the watermarks are read from the comment table, so they did not move: the next run fetches these comments again. Exit code `1` |
 | Data loaded but a view could not be refreshed | The error is logged, `main.py` exits with code `1`; the tables already hold the new run |
 
-Loading once, only after every artist succeeded and the data was checked, prevents a failed run from adding a partial snapshot to the history or leaving the comment table half-replaced. Each load job is all-or-nothing: a failed load leaves its table as it was.
+Loading once, only after every artist succeeded and the data was checked, prevents a failed run from adding a partial snapshot to the history. Load jobs and the MERGE are all-or-nothing: a failed one leaves its table as it was.
 
-**BigQuery sandbox (no billing):** the pipeline only uses load jobs and `CREATE OR REPLACE VIEW`, which the sandbox allows. DML statements (`DELETE`, `INSERT`, `UPDATE`) are not available without billing, so the pipeline does not rely on them.
+**Billing required:** the comment `MERGE` is DML, which the BigQuery sandbox does not allow. Everything else (load jobs, `SELECT`, `CREATE OR REPLACE VIEW`) works in the sandbox.
 
 Error messages include the YouTube reason, e.g. `playlistItems failed: status=403 reason=quotaExceeded`, so the log shows *why* a call failed, not only `403 Forbidden`.
 
@@ -205,10 +231,11 @@ The default limit is **10,000 units per day**, resetting at midnight Pacific tim
 | `/channels` | 1 |
 | `/playlistItems` | ~5 (50 ids per page) |
 | `/videos` | ~5 (50 ids per batch) |
-| `/commentThreads` | up to 200 (10 videos × 20 pages) |
-| **Total** | **~210** |
+| `/commentThreads`, first run | up to 200 (10 videos × 20 pages) |
+| `/commentThreads`, later runs | ~10 (10 videos × usually 1 page: paging stops at the watermark) |
+| **Total** | **~210 on the first run, ~20 after that** |
 
-**Ten artists is roughly 2,100 units, so about 4 full runs per day.** Retried calls also count towards the quota.
+**Ten artists cost roughly 2,100 units on the first run, then about 200 units per run.** A video that enters the selection later (a new release) is read up to `--max-pages` the first time. Retried calls also count towards the quota.
 
 ## Output tables
 
@@ -225,11 +252,27 @@ A value that cannot be converted (e.g. `"abc"` in `view_count`) or a missing col
 | Table / view | Write mode | Content |
 |---|---|---|
 | `youtube_video_table` | `WRITE_APPEND`, partitioned by day on `ingested_at` | **One snapshot per successful run.** Every video appears once per run, so the table grows by ~2,000 rows per run |
-| `youtube_comment_table` | `WRITE_TRUNCATE` | **Latest run only.** Comment text rarely changes and the table is large (~136,000 rows), so keeping every run would mostly duplicate the same rows |
+| `youtube_comment_table` | `MERGE` on `comment_id`, partitioned by **month** on `published_at`, clustered by `video_id` | **Every comment once.** Only comments newer than the watermark are fetched; the MERGE inserts the ones not stored yet (see below) |
+| `youtube_comment_staging` | `WRITE_TRUNCATE` | The new comments of the current run, loaded just before the MERGE. Not meant for analysis |
 | `youtube_video_latest` (view) | — | The rows of the most recent run: current numbers per video |
 | `youtube_video_daily` (view) | — | One row per video per day (last snapshot of the day, Vietnam time) with `views_gained`, `likes_gained`, `comments_gained` since the previous snapshot day |
 
-`ingested_at` is set **once per run** and shared by both tables, so it identifies a run: the comments of a run can be joined to the video snapshot of the same run.
+`ingested_at` is set **once per run** and shared by all tables, so it identifies a run: the comments of a run can be joined to the video snapshot of the same run.
+
+### How new comments are fetched
+
+`/commentThreads` is called with `order=time`, so comments come newest first.
+
+1. Before extracting, `load.py` reads the watermarks from `youtube_comment_table`: for each video, `MAX(published_at)` of its top-level comments. No separate table is needed: the comment table is the source of truth.
+2. For a video **with** a watermark, paging stops once a page goes back past it, usually after 1 page. The check uses the **last** (oldest) thread of the page: a pinned comment is always shown first, whatever its date.
+3. Threads older than the watermark are dropped with their replies. Threads at the watermark itself are kept.
+4. For a video **without** a watermark (first run, or a newly selected video), up to `--max-pages` pages are read.
+5. The new comments are loaded into `youtube_comment_staging`, then merged: a `comment_id` that is not in `youtube_comment_table` yet is inserted, a known one is skipped. Rows published before the oldest comment of the run are not compared (a comment keeps its `published_at`), so the MERGE only reads the latest monthly partitions instead of the whole table.
+6. The watermarks move forward by themselves on the next run, since they are read from the comment table.
+
+**No duplicates:** a comment published at the watermark second, or a rerun after a failure, brings back comments already stored; the MERGE skips them.
+
+**Known limits:** a new reply to an old thread is not fetched, and `like_count` / `reply_count` of a comment are the values at the time it was first loaded. Comments deleted on YouTube stay in the table.
 
 **Do not sum `youtube_video_table` directly** for current numbers — it holds one copy of each video per run. Use `youtube_video_latest`, or filter on one `ingested_at`. Queries that filter on `ingested_at` only scan the matching daily partitions.
 
@@ -250,6 +293,9 @@ ORDER BY views_gained_7d DESC;
 | Identifiers | `artist_name`, `channel_id`, `video_id` (REQUIRED), `channel_title` | STRING |
 | Content | `video_title`, `description`, `duration` (ISO 8601, e.g. `PT3M45S`), `tags`, `category_id` | STRING |
 | Content | `published_at` | TIMESTAMP |
+| Derived | `duration_seconds` (from `duration`) | INT64 |
+| Derived | `content_type`: `Shorts` (≤ 60 s or `#short`), `Teaser`, `Behind`, `Live`, `Lyric`, `MV`, `Other`, guessed from the title by rules in `etl/transform.py` | STRING |
+| Derived | `is_collab`: title names a featured artist (`ft.`, `feat.`, ` x `) | BOOL |
 | Statistics | `view_count`, `like_count`, `comment_count` | INT64 |
 | Pipeline | `_extracted_at`, `ingested_at` | TIMESTAMP |
 | Pipeline | `source` | STRING |
@@ -259,7 +305,8 @@ ORDER BY views_gained_7d DESC;
 | Group | Columns | Type |
 |---|---|---|
 | Identifiers | `artist_name`, `video_id`, `comment_id` (REQUIRED), `channel_id`, `parent_id` | STRING |
-| Content | `author_name`, `comment_text` | STRING |
+| Content | `author_name`, `author_channel_id`, `comment_text` | STRING |
+| Content | `is_channel_owner`: written by the video's own channel, e.g. a pinned promo comment (exclude it from fan analyses) | BOOL |
 | Content | `published_at`, `updated_at` | TIMESTAMP |
 | Engagement | `like_count`, `reply_count` | INT64 |
 | Pipeline | `_extracted_at`, `ingested_at` | TIMESTAMP |
@@ -272,7 +319,7 @@ Top-level comments and replies live in the **same table**, distinguished by `par
 | Top-level comment | `NULL` | actual reply count |
 | Reply | parent's `comment_id` | `NULL` |
 
-**Changing a schema:** edit `schemas/<table>.json`. Adding a `NULLABLE` column is fine. If a column type changes, `WRITE_APPEND` on `youtube_video_table` fails on the old schema: migrate the history in BigQuery (e.g. `CREATE TABLE ... AS SELECT` with `CAST`) instead of dropping the table, otherwise the history is lost.
+**Changing a schema:** edit `schemas/<table>.json`. Adding a `NULLABLE` column is fine: on `WRITE_APPEND` the column is added to the existing table and older rows get `NULL`. If a column type changes, `WRITE_APPEND` on `youtube_video_table` fails on the old schema: migrate the history in BigQuery (e.g. `CREATE TABLE ... AS SELECT` with `CAST`) instead of dropping the table, otherwise the history is lost.
 
 **First run after upgrading from the old version:** the old tables have `STRING` columns and no partitioning. Drop `youtube_video_table` and `youtube_comment_table` once; the next run recreates them from `schemas/*.json`, with `youtube_video_table` partitioned by day.
 
@@ -297,10 +344,13 @@ Logs go to the terminal, and under `run.sh` to `logs/cron.log`:
 ```
 07:00:05 [INFO] [sontungmtp] video count = 232 and upload id = UU...
 07:00:09 [INFO] Saved data/staged/video_table_sontungmtp.csv: 230 rows
+07:00:09 [INFO] Comment videos: 5 most viewed + 5 newest -> 10 videos
+07:00:12 [INFO] Number of new comments = 214 (1876 older threads skipped)
 07:03:12 [WARNING] Stop comments: video=FN7ALfpGxiI after 11 page(s) kept, reason=processingFailure
-07:21:40 [INFO] All 10 artists done: 2145 videos, 136296 comments
-07:21:52 [INFO] [load] ingested 2145 rows to ...youtube_video_table (WRITE_APPEND)
-07:22:30 [INFO] [load] ingested 136296 rows to ...youtube_comment_table (WRITE_TRUNCATE)
+07:04:40 [INFO] All 10 artists done: 2145 videos, 2390 comments
+07:04:52 [INFO] [load] ingested 2145 rows to ...youtube_video_table (WRITE_APPEND)
+07:04:55 [INFO] [load] ingested 2390 rows to ...youtube_comment_staging (WRITE_TRUNCATE)
+07:04:58 [INFO] [merge] 2310 new rows inserted into ...youtube_comment_table (2390 in staging, 1.2 MB processed)
 07:22:31 [INFO] [view] refreshed youtube_video_daily
 07:22:32 [INFO] [view] refreshed youtube_video_latest
 ```

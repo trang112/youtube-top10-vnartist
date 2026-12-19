@@ -5,10 +5,15 @@
    run before BigQuery is touched.
 2. load(): one load job per table. A load job is all-or-nothing: if it fails,
    the table stays as it was.
-3. create_views(): refresh the views in sql/.
+3. merge_comments(): load the new comments into a staging table, then MERGE
+   them into the comment table on comment_id, so a comment is never stored twice.
+4. create_views(): refresh the views in sql/.
+5. read_watermarks(): newest comment already loaded per video, read from the
+   comment table, so the extract step only fetches new comments.
 
-Works in the BigQuery sandbox (no billing): only load jobs and
-CREATE OR REPLACE VIEW are used, no DML (DELETE / INSERT / UPDATE).
+Needs billing on the job project: MERGE is a DML statement, which the
+BigQuery sandbox does not allow. Everything else is load jobs, SELECT and
+CREATE OR REPLACE VIEW.
 """
 import json
 import os
@@ -17,6 +22,7 @@ from pathlib import Path
 import pandas as pd
 import logging
 from dotenv import load_dotenv
+from google.api_core.exceptions import NotFound
 from google.cloud import bigquery
 
 
@@ -108,20 +114,31 @@ def prepare(df: pd.DataFrame, table_name: str, ingested_at: pd.Timestamp,
 
 
 def load(df: pd.DataFrame, table_name: str, write_disposition: str,
-         partition_field: str | None = None) -> None:
+         partition_field: str | None = None, schema_name: str | None = None) -> None:
   """Load a DataFrame returned by prepare() into a BigQuery table.
 
   write_disposition:
-    - WRITE_APPEND   : add this run to the table (history)
+    - WRITE_APPEND   : add this run to the table (history). Columns added to
+                       schemas/<table>.json are added to the existing table
+                       (older rows get NULL).
     - WRITE_TRUNCATE : replace the table with this run (latest only)
   partition_field:
     TIMESTAMP column to partition the table by day. Only used when the table
     is created; an existing table keeps its partitioning.
+  schema_name:
+    schemas/<schema_name>.json to use; defaults to table_name (the staging
+    table uses the comment table's schema).
   """
+  if df.empty:
+      logger.info("[load] %s: 0 rows, nothing to load", table_name)
+      return
   client = get_client()
   table_id = f"{get_project(client)}.{get_dataset()}.{table_name}"
 
-  job_config = bigquery.LoadJobConfig(write_disposition=write_disposition, schema=read_schema(table_name))
+  job_config = bigquery.LoadJobConfig(write_disposition=write_disposition,
+                                      schema=read_schema(schema_name or table_name))
+  if write_disposition == "WRITE_APPEND":
+      job_config.schema_update_options = [bigquery.SchemaUpdateOption.ALLOW_FIELD_ADDITION]
   if partition_field:
       job_config.time_partitioning = bigquery.TimePartitioning(
           type_=bigquery.TimePartitioningType.DAY, field=partition_field)
@@ -143,3 +160,85 @@ def create_views() -> None:
       sql = sql.replace("{project}", project).replace("{dataset}", dataset)
       client.query(sql).result()
       logger.info("[view] refreshed %s", path.stem)
+
+
+def table_id(client: bigquery.Client, table_name: str) -> str:
+  return f"{get_project(client)}.{get_dataset()}.{table_name}"
+
+
+def ensure_comment_table(client: bigquery.Client, table_name: str) -> None:
+  """Create the comment table if it does not exist yet.
+
+  Partitioned by MONTH on published_at (comments span many years; DAY would
+  pass BigQuery's 4,000-partition limit) and clustered by video_id, so the
+  MERGE and queries on recent comments only read the latest partitions.
+  An existing table keeps its partitioning.
+  """
+  table = bigquery.Table(table_id(client, table_name), schema=read_schema(table_name))
+  table.time_partitioning = bigquery.TimePartitioning(
+      type_=bigquery.TimePartitioningType.MONTH, field="published_at")
+  table.clustering_fields = ["video_id"]
+  client.create_table(table, exists_ok=True)
+
+
+def merge_comments(df: pd.DataFrame, table_name: str, staging_name: str) -> None:
+  """Add the comments of df that are not in table_name yet (matched on comment_id).
+
+  1. Load df into staging_name (WRITE_TRUNCATE: the staging table only ever
+     holds the current run).
+  2. MERGE staging into the comment table: new comment_id -> INSERT, known
+     comment_id -> nothing. The MERGE is all-or-nothing.
+
+  Only target rows published on or after the oldest comment of this run are
+  compared: a comment_id always keeps its published_at, so older rows cannot
+  match. With the MONTH partitioning this filter limits the MERGE to the
+  latest partitions instead of the whole table.
+  """
+  if df.empty:
+      logger.info("[merge] %s: 0 new comments, nothing to merge", table_name)
+      return
+  client = get_client()
+  ensure_comment_table(client, table_name)
+  load(df, staging_name, "WRITE_TRUNCATE", schema_name=table_name)
+
+  columns = [field.name for field in read_schema(table_name)]
+  sql = f"""
+MERGE `{table_id(client, table_name)}` AS t
+USING `{table_id(client, staging_name)}` AS s
+ON t.comment_id = s.comment_id
+   AND t.published_at >= @min_published_at
+WHEN NOT MATCHED THEN
+  INSERT ({", ".join(columns)})
+  VALUES ({", ".join("s." + c for c in columns)})
+"""
+  min_published_at = pd.to_datetime(df["published_at"], utc=True).min()
+  job_config = bigquery.QueryJobConfig(query_parameters=[
+      bigquery.ScalarQueryParameter("min_published_at", "TIMESTAMP", min_published_at.to_pydatetime())])
+  job = client.query(sql, job_config=job_config)
+  job.result()
+  logger.info("[merge] %d new rows inserted into %s (%d in staging, %.1f MB processed)",
+              job.num_dml_affected_rows or 0, table_id(client, table_name), len(df),
+              (job.total_bytes_processed or 0) / 1e6)
+
+
+def read_watermarks(table_name: str) -> dict:
+  """{video_id: publish time of the newest top-level comment} from the comment table.
+
+  Empty dict when the table does not exist yet (first run): every video is
+  then read up to --max-pages. Reads 3 small columns, a few MB at most.
+  """
+  client = get_client()
+  full_id = table_id(client, table_name)
+  try:
+      client.get_table(full_id)
+  except NotFound:
+      logger.info("[watermark] %s does not exist yet: first run, all comments are new", full_id)
+      return {}
+  rows = client.query(f"""
+      SELECT video_id, MAX(published_at) AS last_comment_at
+      FROM `{full_id}`
+      WHERE parent_id IS NULL
+      GROUP BY video_id""").result()
+  watermarks = {row.video_id: row.last_comment_at for row in rows}
+  logger.info("[watermark] %d videos already have comments in %s", len(watermarks), full_id)
+  return watermarks

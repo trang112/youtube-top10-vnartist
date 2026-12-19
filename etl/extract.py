@@ -188,18 +188,49 @@ def get_videos_raw(video_id: list, base_url: str, api_key: str) -> list[dict]:
     return video_raw
 
 
-def get_comment_raw(video_id: list, base_url: str, api_key: str, maxResults: int = 100, max_pages: int = 20) -> list[dict]:
+def parse_time(value: str) -> datetime:
+    """'2026-12-19T10:00:00Z' -> timezone-aware datetime (UTC)."""
+    return datetime.fromisoformat(value.replace("Z", "+00:00"))
+
+
+def thread_published_at(thread: dict) -> datetime:
+    """Publish time of the top-level comment of a /commentThreads item."""
+    return parse_time(thread["snippet"]["topLevelComment"]["snippet"]["publishedAt"])
+
+
+def page_reached_watermark(page: dict, watermark: datetime) -> bool:
+    """True when the page already goes back past the watermark, i.e. the
+    following pages only hold comments that were fetched in an earlier run.
+
+    With order=time the threads come newest first, so the LAST thread of the
+    page is the oldest one. The first thread cannot be used: a pinned comment
+    is always shown first, whatever its date.
     """
-    Call the end point /commentThreads for each video, paginate up to max_pages.
-    Return the raw payload per page.
+    items = page.get("items", [])
+    return not items or thread_published_at(items[-1]) < watermark
+
+
+def get_comment_raw(video_id: list, base_url: str, api_key: str, maxResults: int = 100,
+                    max_pages: int = 20, watermarks: dict | None = None) -> list[dict]:
+    """
+    Call the end point /commentThreads for each video, newest comments first,
+    paginate up to max_pages. Return the raw payload per page.
+
+    watermarks: {video_id: publish time of the newest top-level comment already
+    stored}. For a video with a watermark, paging stops as soon as a page goes
+    back past it, so a run usually costs 1 call (1 quota unit) per video.
+    A video without a watermark (first time) is read up to max_pages.
+    Comments older than the watermark are dropped later in build_comment_table.
 
     On an error in SKIPPABLE_COMMENT_REASONS (e.g. commentsDisabled, or
     processingFailure on a deep page) the pages already fetched for that video
     are kept and the loop moves on to the next video.
     Any other error (e.g. quotaExceeded) is raised.
     """
+    watermarks = watermarks or {}
     comment_raw = []
     for vid in video_id:
+        watermark = watermarks.get(vid)
         page_token = None
         page = 0
         while page < max_pages:
@@ -223,6 +254,9 @@ def get_comment_raw(video_id: list, base_url: str, api_key: str, maxResults: int
             data["_extracted_at"] = datetime.now(timezone.utc).isoformat()
             comment_raw.append(data)
             page += 1
+            if watermark is not None and page_reached_watermark(data, watermark):
+                logger.debug("video=%s reached watermark %s after %d page(s)", vid, watermark, page)
+                break
             page_token = data.get("nextPageToken")
             if not page_token:
                 break
