@@ -1,0 +1,18 @@
+[
+  {"name": "artist_name",   "type": "STRING",    "mode": "REQUIRED", "description": "Artist label set in artists.json"},
+  {"name": "channel_id",    "type": "STRING",    "mode": "REQUIRED", "description": "YouTube channel ID"},
+  {"name": "channel_title", "type": "STRING",    "mode": "NULLABLE", "description": "Channel name at extraction time"},
+  {"name": "video_id",      "type": "STRING",    "mode": "REQUIRED", "description": "YouTube video ID"},
+  {"name": "video_title",   "type": "STRING",    "mode": "NULLABLE", "description": "Video title"},
+  {"name": "description",   "type": "STRING",    "mode": "NULLABLE", "description": "Video description"},
+  {"name": "published_at",  "type": "TIMESTAMP", "mode": "NULLABLE", "description": "Video publish time (UTC)"},
+  {"name": "duration",      "type": "STRING",    "mode": "NULLABLE", "description": "ISO 8601 duration, e.g. PT3M45S"},
+  {"name": "tags",          "type": "STRING",    "mode": "NULLABLE", "description": "Video tags joined by |"},
+  {"name": "category_id",   "type": "STRING",    "mode": "NULLABLE", "description": "YouTube category ID"},
+  {"name": "view_count",    "type": "INT64",     "mode": "NULLABLE", "description": "Views at extraction time"},
+  {"name": "like_count",    "type": "INT64",     "mode": "NULLABLE", "description": "Likes at extraction time; NULL if hidden"},
+  {"name": "comment_count", "type": "INT64",     "mode": "NULLABLE", "description": "Comments at extraction time; NULL if disabled"},
+  {"name": "_extracted_at", "type": "TIMESTAMP", "mode": "NULLABLE", "description": "When the API call was made (UTC)"},
+  {"name": "source",        "type": "STRING",    "mode": "NULLABLE", "description": "Data source, added in load step"},
+  {"name": "ingested_at",   "type": "TIMESTAMP", "mode": "NULLABLE", "description": "When the row was loaded to BigQuery (UTC)"}
+]

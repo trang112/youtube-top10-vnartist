@@ -1,0 +1,19 @@
+# Only the packages the pipeline imports directly; pip installs their dependencies.
+# Notebook / Jupyter packages are not needed to run the pipeline.
+
+# YouTube API calls (requests) and retry (urllib3 Retry)
+requests==2.34.2
+urllib3==2.8.1
+
+# BigQuery load: pyarrow + db-dtypes are used by load_table_from_dataframe,
+# pandas-gbq is required by google-cloud-bigquery for DataFrame loads
+google-cloud-bigquery==3.44.0
+pyarrow==25.0.1
+db-dtypes==1.7.1
+pandas-gbq==0.35.8
+
+# Data processing (pandas 3.x needs Python 3.11+)
+pandas==3.0.5
+
+# Environment variables (.env)
+python-dotenv==1.2.3

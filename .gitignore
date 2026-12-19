@@ -1,0 +1,26 @@
+# Secrets
+.env
+*.json.key
+keys/
+
+# Virtual environment
+.venv/
+venv/
+
+# Python cache
+__pycache__/
+*.pyc
+*.pyo
+
+# Data outputs
+data/
+logs/
+
+# Jupyter
+.ipynb_checkpoints/
+*.ipynb
+
+# Local scratch data
+data3.json
+data_comment.csv
+data_comment.json
