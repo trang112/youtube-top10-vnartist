@@ -3,7 +3,8 @@
 1. Read the comment watermarks from the comment table: newest comment
    already loaded per video.
 2. Extract + transform every artist in artists.json (nothing is loaded yet).
-   Comments: the --top-views most viewed + the --newest newest videos of each
+   Comments: the --top-views (default 10) most viewed videos of each artist
+   (plus the --newest newest ones, 0 by default),
    artist, only comments newer than the watermark.
 3. If any artist failed, stop with exit code 1 and load nothing, so BigQuery
    keeps the last complete run instead of a mix of old and new data.
@@ -48,8 +49,8 @@ COMMENT_STAGING = "youtube_comment_staging"
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description = "ETL pipeline for Youtube channel")
     parser.add_argument("--artist-file", default = "artists.json", help = "Channel handle and artist information")
-    parser.add_argument("--top-views", type = int, default = 5, help = "Most viewed videos per artist to read comments from")
-    parser.add_argument("--newest", type = int, default = 5, help = "Newest videos per artist to read comments from")
+    parser.add_argument("--top-views", type = int, default = 10, help = "Most viewed videos per artist to read comments from")
+    parser.add_argument("--newest", type = int, default = 0, help = "Newest videos per artist to read comments from (0 = none)")
     parser.add_argument("--log-level", default = "INFO", choices=["DEBUG", "INFO", "WARNING", "ERROR"])
     parser.add_argument("--max-pages",   type=int, default=20)
     parser.add_argument("--skip-load",   action="store_true")

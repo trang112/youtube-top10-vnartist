@@ -97,9 +97,12 @@ def build_video_table(video_raw: list[dict], artist_name:str) -> pd.DataFrame:
     return df_video
 
 
-def select_comment_videos(df: pd.DataFrame, top_views: int = 5, newest: int = 5) -> list:
-    """Videos to read comments from: the top_views most viewed videos (old hits)
-    plus the newest videos (recent releases), without duplicates.
+def select_comment_videos(df: pd.DataFrame, top_views: int = 10, newest: int = 0) -> list:
+    """Videos to read comments from: the top_views most viewed videos, plus
+    the newest videos (recent releases) when newest > 0, without duplicates.
+
+    The default (top 10 by views, all time) gives a stable list: a new video
+    rarely enters it, so the same videos are followed run after run.
     """
     if df.empty:
         logger.warning("DataFrame is empty - no video to choose")

@@ -55,7 +55,7 @@ The 10 artists in `artists.json` are chosen by **personal preference**. They are
 | 1 | `/channels` | handle | `uploads_id`, `video_count` |
 | 2 | `/playlistItems` | `uploads_id` | list of `video_id` |
 | 3 | `/videos` | `video_id` (batches of 50) | video details |
-| 4 | `/commentThreads` | 5 most viewed + 5 newest `video_id` | new comments + replies |
+| 4 | `/commentThreads` | 10 most viewed `video_id` | new comments + replies |
 
 Each step feeds the next. There is no endpoint that goes directly from a channel ID to comments.
 
@@ -187,8 +187,10 @@ Artists are configured in `artists.json`:
 | Parameter | Default | Description |
 |---|---|---|
 | `--artist-file` | `artists.json` | JSON list of `handle` + `artist_name` |
-| `--top-views` | `5` | Most viewed videos per artist to read comments from (old hits) |
-| `--newest` | `5` | Newest videos per artist to read comments from (recent releases); a video in both lists is read once |
+| `--top-views` | `10` | Most viewed videos per artist (all time) to read comments from |
+| `--newest` | `0` | Also read the N newest videos per artist (recent releases); a video in both lists is read once |
+
+**Why the top 10 by views:** the list is stable (a new video rarely enters an artist's all-time top 10), so the same videos are followed run after run and their comment history has no gaps. The trade-off: comments of brand-new releases are not collected until they reach the top 10. Video statistics are collected for **every** video, whatever this setting.
 | `--max-pages` | `20` | Max comment pages per video (100 comments per page). Only reached the first time a video is read; after that, paging stops at the watermark |
 | `--skip-load` | off | Extract and transform only; nothing is sent to BigQuery |
 | `--log-level` | `INFO` | `DEBUG` / `INFO` / `WARNING` / `ERROR` |
@@ -344,7 +346,7 @@ Logs go to the terminal, and under `run.sh` to `logs/cron.log`:
 ```
 07:00:05 [INFO] [sontungmtp] video count = 232 and upload id = UU...
 07:00:09 [INFO] Saved data/staged/video_table_sontungmtp.csv: 230 rows
-07:00:09 [INFO] Comment videos: 5 most viewed + 5 newest -> 10 videos
+07:00:09 [INFO] Comment videos: 10 most viewed + 0 newest -> 10 videos
 07:00:12 [INFO] Number of new comments = 214 (1876 older threads skipped)
 07:03:12 [WARNING] Stop comments: video=FN7ALfpGxiI after 11 page(s) kept, reason=processingFailure
 07:04:40 [INFO] All 10 artists done: 2145 videos, 2390 comments
