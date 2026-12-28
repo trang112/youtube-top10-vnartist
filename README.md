@@ -64,6 +64,7 @@ Each step feeds the next. There is no endpoint that goes directly from a channel
 ```
 youtube-top10-vnartist/
 ├── main.py                 # CLI entry point: runs every artist, then loads once
+├── classify.py             # labels comments with Claude (run after main.py)
 ├── run.sh                  # wrapper script for cron, logs the exit code
 ├── artists.json            # channel handles and artist labels to pull
 ├── requirements.txt
@@ -74,16 +75,20 @@ youtube-top10-vnartist/
 │   ├── __init__.py
 │   ├── extract.py          # API calls with retry and error handling
 │   ├── transform.py        # flatten JSON → DataFrame
-│   └── load.py             # cast to schema, load videos, MERGE comments, refresh views
+│   ├── load.py             # cast to schema, load videos, MERGE comments and labels, refresh views
+│   └── classify.py         # Claude prompt, output schema, realtime and batch calls
 ├── schemas/
 │   ├── youtube_video_table.json     # column names, types, modes, descriptions
-│   └── youtube_comment_table.json
+│   ├── youtube_comment_table.json
+│   └── youtube_comment_label.json   # one Claude label per comment
 ├── sql/                    # BigQuery views, refreshed after every load
 │   ├── youtube_video_latest.sql
 │   └── youtube_video_daily.sql
 ├── data/                   # not committed
 │   ├── raw/                # video_raw_<artist>.json, comment_raw_<artist>.json
-│   └── staged/             # video_table_<artist>.csv, comment_table_<artist>.csv
+│   ├── staged/             # video_table_<artist>.csv, comment_table_<artist>.csv
+│   ├── batches/            # <batch_id>.json: comments of each Claude batch request
+│   └── eval/               # hand-labeled sample to check Claude's labels
 └── logs/                   # not committed
     └── cron.log
 ```
@@ -325,6 +330,49 @@ Top-level comments and replies live in the **same table**, distinguished by `par
 
 **First run after upgrading from the old version:** the old tables have `STRING` columns and no partitioning. Drop `youtube_video_table` and `youtube_comment_table` once; the next run recreates them from `schemas/*.json`, with `youtube_video_table` partitioned by day.
 
+## Comment classification (Claude)
+
+`classify.py` labels every comment with **Claude Haiku 5.5** (`claude-haiku-5-5`, default) or **Claude Opus 5.5** (`--model claude-opus-5-5`) and stores the result in `youtube_comment_label`. It runs as a separate script after `main.py`, so a Claude problem never blocks the YouTube load.
+
+| Column | Values |
+|---|---|
+| `topic` | `praise`, `criticism`, `nostalgia`, `personal_story`, `lyrics`, `call_to_action`, `tag_friend`, `question`, `spam_promo`, `other` |
+| `sentiment` | `positive`, `neutral`, `negative` |
+| `language` | `vi`, `en`, `ko`, `ja`, `zh`, `th`, `id`, `other`, `none` (emoji or symbols only) |
+| `comment_id`, `video_id` | join `youtube_comment_table` |
+| `model`, `prompt_version`, `labeled_at` | which model and prompt produced the label, and when |
+
+How it works:
+
+1. Read the comments that have text and no label for the current `PROMPT_VERSION` (`etl/classify.py`).
+2. Send them in groups of 50 per request. The answer is constrained by a JSON schema (structured output), so it is always valid JSON with allowed values only. The comment texts are passed as data; the prompt tells Claude not to follow instructions written inside a comment.
+3. MERGE the labels on `(comment_id, prompt_version)`: a comment is never labeled twice. Labels are merged every 2,000 comments, so a crash does not lose what is already done.
+4. A group that fails (API error after the SDK's retries, refusal, truncated answer) stays unlabeled and is retried by the next run.
+
+**Which model:** Haiku 5.5 costs ~40x less than Opus 5.5 and is good enough for short comments; Opus 5.5 is more accurate on hard ones (irony, slang, comments that mix topics). Compare both on the hand-labeled sample with `--eval` (add `--model claude-opus-5-5` for Opus). Quicker: `--review` lets Claude label first and you only check its labels (write `ok`, or the right label, in the `*_check` columns); `--score` counts the result. Checking a label you can already see tends to agree with it more than labeling from scratch, so `--review` reads a little higher than `--eval`.
+
+Settings: effort `low`, `max_tokens` 8,000, the system prompt is cached. With Opus 5.5, realtime requests use **server-side fallbacks** (`fallbacks="default"`): if Opus 5.5 declines a group, the API answers it with its default fallback model, and `model` records which model answered. Haiku 5.5 and the Batches API have no fallback: a declined group stays unlabeled.
+
+```bash
+python classify.py --dry-run                 # count unlabeled comments, rough cost; no Claude call
+python classify.py --export-eval 200         # 200 comments to data/eval/ to label by hand (free)
+python classify.py --eval data/eval/comment_label_eval.csv   # agreement Claude vs hand labels
+python classify.py --review 100              # Claude labels 100 of them, you check its labels in a CSV
+python classify.py --score data/eval/comment_label_review_claude-haiku-5-5.csv   # accuracy of your checks (free)
+python classify.py --limit 100               # small paid test, logs the real tokens and cost
+python classify.py --batch                   # backfill with the Batches API (50% cheaper, < 24 h)
+python classify.py --batch-id msgbatch_...   # collect a batch if the script stopped while waiting
+python classify.py                           # realtime: the new comments since the last run
+```
+
+**Credentials:** on your own machine, `ant auth login` (no key to copy); on the VM, `ANTHROPIC_API_KEY` in `.env` (see `example.env`).
+
+**Cost** (per million input / output tokens: Haiku 5.5 $0.10 / $0.50, Opus 5.5 $4 / $20; output, including thinking, is most of it): `--dry-run` gives a rough estimate; `--limit 100` measures the real cost per comment. Rough estimate for the first run on ~200,000 comments: ~$5 with Haiku (~$2.6 with `--batch`), ~$200 with Opus (~$100 with `--batch`). After that only new comments are labeled (~300 per day: under 1 cent with Haiku, ~$0.30 with Opus).
+
+**Billing:** the cost goes to the Anthropic organization of the key or the `ant auth login` account. Use your own account for a personal project.
+
+**Changing the prompt or the topics:** bump `PROMPT_VERSION` in `etl/classify.py`. Every comment is then labeled again (and billed again) under the new version; old labels stay, so filter on `prompt_version`.
+
 ## Data notes
 
 **`artist_name` is a label we set ourselves**, not an API field. `channel_title` can be changed by the channel owner at any time, so it is not safe to use as a grouping key.
@@ -385,19 +433,46 @@ crontab -e
 
 Run the schedule in **one place only** (the VM or a local machine). Two schedules writing to the same dataset can overwrite each other's runs.
 
-**Limitation:** cron on a local machine skips runs while the machine is off or suspended — cron does not catch up. The VM below avoids this. For catch-up behaviour without a VM, move the job to Cloud Run Jobs with Cloud Scheduler.
+Two runs never overlap: `run.sh` takes a lock (`logs/run.lock`) and a second run that starts meanwhile is skipped. Two MERGEs at the same time could otherwise insert the same new comments twice. Each successful run touches `logs/last_success`.
+
+### Catching up missed runs (local machine)
+
+cron does not catch up: a run is skipped when the machine is off or asleep at 07:00 / 23:00. On a laptop, a user-level **anacron** (no root needed) runs a catch-up once per day:
+
+```bash
+mkdir -p ~/.anacron/etc ~/.anacron/spool
+cat > ~/.anacron/etc/anacrontab <<'TAB'
+SHELL=/bin/bash
+PATH=/usr/local/bin:/usr/bin:/bin
+START_HOURS_RANGE=8-22
+# period(days)  delay(min)  job-id       command
+1               5           youtube_etl  "/path/to/youtube-top10-vnartist/run.sh" --catch-up
+TAB
+
+crontab -e   # add, next to the 07:00 / 23:00 line:
+@reboot    /usr/sbin/anacron -s -t "$HOME/.anacron/etc/anacrontab" -S "$HOME/.anacron/spool"
+15 * * * * /usr/sbin/anacron -s -t "$HOME/.anacron/etc/anacrontab" -S "$HOME/.anacron/spool"
+```
+
+cron starts anacron at boot and every hour. Between 08:00 and 22:00, once a day, anacron runs `run.sh --catch-up`, which exits at once if a run already succeeded today (`logs/last_success`), and otherwise runs the pipeline. Comments are not lost by a missed day (the next run fetches everything newer than the watermark), but **video snapshots are**: the API only gives today's numbers, so a day without a run has no row in `youtube_video_daily`, and the next day's `views_gained` covers the whole gap.
+
+Test it without waiting: `/usr/sbin/anacron -d -n -s -t ~/.anacron/etc/anacrontab -S ~/.anacron/spool`.
+
+On the VM (always on) plain cron is enough.
 
 ## Deployment on Google Cloud
 
 1. Connect to the VM from a terminal
 2. Check `python3 --version` is 3.11 or newer
 3. Clone the repo onto the VM and create `.venv` (see [Setup](#setup))
-4. Put `.env` on the VM (three lines, see above)
-5. Grant the VM's service account access to datasets
+4. Put `.env` on the VM (see [On the VM](#on-the-vm); no `GOOGLE_APPLICATION_CREDENTIALS`)
+5. Grant the VM's service account access to datasets (*BigQuery Job User* and *BigQuery Data Editor*), and give the VM the BigQuery access scope (VM stopped → Edit → Access scopes → *Allow full access to all Cloud APIs*); without the scope, calls fail with 403 insufficient scopes even when the roles are granted
 6. Reserve a static external IP (optional)
-7. Run `./run.sh` once by hand, then schedule with cron
+7. Set the VM to Vietnam time, so cron's 07:00 / 23:00 are Vietnam time (VMs default to UTC)
+8. Run `./run.sh` once by hand, then schedule with cron, and remove the schedule from any other machine (run it in one place only)
 
 ```bash
+sudo timedatectl set-timezone Asia/Ho_Chi_Minh
 chmod +x run.sh
 export EDITOR=nano
 crontab -e
@@ -413,6 +488,7 @@ crontab -e
 - [x] Retry temporary API errors and stop instead of loading partial data
 - [x] Keep the history of video statistics (one snapshot per run) and a daily growth view
 - [ ] Add a quota counter in `get_comment_raw` so the script stops before hitting the daily limit
+- [x] Label comments with Claude (topic, sentiment, language)
 - [ ] Continue to transform data in BigQuery to create ready data for Data Analyst
 - [ ] Connect with PBI to analyze data crawl
 

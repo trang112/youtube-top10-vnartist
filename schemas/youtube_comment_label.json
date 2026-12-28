@@ -1,0 +1,10 @@
+[
+  {"name": "comment_id", "type": "STRING", "mode": "REQUIRED", "description": "YouTube comment ID; joins youtube_comment_table.comment_id"},
+  {"name": "video_id", "type": "STRING", "mode": "REQUIRED", "description": "YouTube video ID of the comment"},
+  {"name": "topic", "type": "STRING", "mode": "REQUIRED", "description": "Main topic of the comment (see TOPICS in etl/classify.py)"},
+  {"name": "sentiment", "type": "STRING", "mode": "REQUIRED", "description": "positive / neutral / negative"},
+  {"name": "language", "type": "STRING", "mode": "REQUIRED", "description": "Main language: vi, en, ko, ja, zh, th, id, other, none (emoji or symbols only)"},
+  {"name": "model", "type": "STRING", "mode": "REQUIRED", "description": "Claude model that produced the label (a fallback model when the requested one declined)"},
+  {"name": "prompt_version", "type": "STRING", "mode": "REQUIRED", "description": "PROMPT_VERSION in etl/classify.py; a new version relabels every comment"},
+  {"name": "labeled_at", "type": "TIMESTAMP", "mode": "REQUIRED", "description": "When the label was produced (UTC)"}
+]

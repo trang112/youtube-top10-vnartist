@@ -10,6 +10,8 @@
 4. create_views(): refresh the views in sql/.
 5. read_watermarks(): newest comment already loaded per video, read from the
    comment table, so the extract step only fetches new comments.
+6. read_unlabeled() / merge_labels(): comments without a Claude label, and
+   MERGE of the new labels on (comment_id, prompt_version). Used by classify.py.
 
 Needs billing on the job project: MERGE is a DML statement, which the
 BigQuery sandbox does not allow. Everything else is load jobs, SELECT and
@@ -242,3 +244,88 @@ def read_watermarks(table_name: str) -> dict:
   watermarks = {row.video_id: row.last_comment_at for row in rows}
   logger.info("[watermark] %d videos already have comments in %s", len(watermarks), full_id)
   return watermarks
+
+
+def ensure_label_table(client: bigquery.Client, table_name: str) -> None:
+  """Create the comment label table if it does not exist yet (clustered by video_id)."""
+  table = bigquery.Table(table_id(client, table_name), schema=read_schema(table_name))
+  table.clustering_fields = ["video_id"]
+  client.create_table(table, exists_ok=True)
+
+
+def read_unlabeled(comment_table: str, label_table: str, prompt_version: str,
+                   limit: int | None = None, count_only: bool = False) -> pd.DataFrame | int:
+  """Comments with text that have no label for prompt_version yet, newest first.
+
+  Columns: comment_id, video_id, comment_text. Empty comments are skipped
+  (nothing to classify). count_only: return only how many there are
+  (counted in BigQuery, nothing downloaded).
+  """
+  client = get_client()
+  ensure_label_table(client, label_table)
+  if count_only:
+      params = [bigquery.ScalarQueryParameter("prompt_version", "STRING", prompt_version)]
+      n = list(client.query(f"""
+SELECT COUNT(*) AS n
+FROM `{table_id(client, comment_table)}` AS c
+LEFT JOIN `{table_id(client, label_table)}` AS l
+  ON l.comment_id = c.comment_id AND l.prompt_version = @prompt_version
+WHERE l.comment_id IS NULL
+  AND TRIM(COALESCE(c.comment_text, '')) != ''""",
+          job_config=bigquery.QueryJobConfig(query_parameters=params)).result())[0].n
+      return min(n, limit) if limit else n
+  sql = f"""
+SELECT c.comment_id, c.video_id, c.comment_text
+FROM `{table_id(client, comment_table)}` AS c
+LEFT JOIN `{table_id(client, label_table)}` AS l
+  ON l.comment_id = c.comment_id AND l.prompt_version = @prompt_version
+WHERE l.comment_id IS NULL
+  AND TRIM(COALESCE(c.comment_text, '')) != ''
+ORDER BY c.published_at DESC
+{"LIMIT @limit" if limit else ""}"""
+  params = [bigquery.ScalarQueryParameter("prompt_version", "STRING", prompt_version)]
+  if limit:
+      params.append(bigquery.ScalarQueryParameter("limit", "INT64", limit))
+  df = client.query(sql, job_config=bigquery.QueryJobConfig(query_parameters=params)).to_dataframe(create_bqstorage_client=False)
+  logger.info("[label] %d comments without a %s label", len(df), prompt_version)
+  return df
+
+
+def merge_labels(df: pd.DataFrame, table_name: str, staging_name: str) -> None:
+  """Add the labels of df that are not in table_name yet, matched on
+  (comment_id, prompt_version): a comment is never labeled twice for one
+  prompt version. Same staging + MERGE steps as merge_comments()."""
+  if df.empty:
+      logger.info("[merge] %s: 0 labels, nothing to merge", table_name)
+      return
+  client = get_client()
+  ensure_label_table(client, table_name)
+  load(cast_to_schema(df, read_schema(table_name)), staging_name, "WRITE_TRUNCATE",
+       schema_name=table_name)
+
+  columns = [field.name for field in read_schema(table_name)]
+  job = client.query(f"""
+MERGE `{table_id(client, table_name)}` AS t
+USING `{table_id(client, staging_name)}` AS s
+ON t.comment_id = s.comment_id AND t.prompt_version = s.prompt_version
+WHEN NOT MATCHED THEN
+  INSERT ({", ".join(columns)})
+  VALUES ({", ".join("s." + c for c in columns)})
+""")
+  job.result()
+  logger.info("[merge] %d new labels inserted into %s (%d in staging)",
+              job.num_dml_affected_rows or 0, table_id(client, table_name), len(df))
+
+
+def read_comment_sample(comment_table: str, n: int) -> pd.DataFrame:
+  """n comments with text, picked at random but always the same ones
+  (ordered by a hash of comment_id). Used to build the hand-labeled eval set."""
+  client = get_client()
+  sql = f"""
+SELECT comment_id, video_id, artist_name, comment_text
+FROM `{table_id(client, comment_table)}`
+WHERE TRIM(COALESCE(comment_text, '')) != ''
+ORDER BY FARM_FINGERPRINT(comment_id)
+LIMIT @n"""
+  job_config = bigquery.QueryJobConfig(query_parameters=[bigquery.ScalarQueryParameter("n", "INT64", n)])
+  return client.query(sql, job_config=job_config).to_dataframe(create_bqstorage_client=False)

@@ -17,3 +17,6 @@ pandas==3.0.5
 
 # Environment variables (.env)
 python-dotenv==1.2.3
+
+# Comment classification with Claude (classify.py)
+anthropic==2.23.0
